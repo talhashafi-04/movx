@@ -20,3 +20,7 @@ outputs/
 Thumbs.db
 .vscode/
 .idea/
+
+# 3D lifting: third-party code and downloaded weights (python src/lift_3d.py fetch)
+third_party/
+models/lift3d/
