@@ -30,11 +30,16 @@ from event_labels import DEFAULT_LABELS, natural_key, read_labels  # noqa: E402
 THIRD = ROOT / "third_party" / "MotionAGFormer"
 REPO_URL = "https://github.com/TaatiTeam/MotionAGFormer.git"
 REPO_COMMIT = "4756fd1eb7cc73f0e991f091ff2280e030ab85f3"
-WEIGHTS = {  # Google Drive ids from the MotionAGFormer README (Human3.6M, 243 frames)
-    "b-h36m": ("1Iii5EwsFFm9_9lKBUPfN8bV5LmfkNUMP", "motionagformer-b-h36m.pth.tr"),
+# name: (Google Drive id, file, n_layers, dim_feat, n_frames)
+WEIGHTS = {
+    # MotionAGFormer README, trained on Human3.6M only
+    "b-h36m": ("1Iii5EwsFFm9_9lKBUPfN8bV5LmfkNUMP", "motionagformer-b-h36m.pth.tr", 16, 128, 243),
+    # AthletePose3D release (non-commercial research licence), fine-tuned on AP3D
+    "s-ap3d": ("1IefdQBeaO6Ejpbfi4qvK2SUOupzgLxfJ", "motionagformer-s-ap3d.pth.tr", 26, 64, 81),
+    # ours: B fine-tuned on AthletePose3D at 240 fps with detector-style noise (src/finetune_lift.py)
+    "b-ap3d240": (None, "motionagformer-b-ap3d240.pth.tr", 16, 128, 243),
 }
 CKPT_DIR = ROOT / "models" / "lift3d"
-N_FRAMES = 243
 IMG_W, IMG_H = 1920, 1080
 
 # Human3.6M-17: 0 pelvis, 1-3 right hip/knee/ankle, 4-6 left hip/knee/ankle, 7 spine, 8 thorax,
@@ -113,8 +118,8 @@ def fetch(_args=None):
         subprocess.run(["git", "clone", "-q", REPO_URL, str(THIRD)], check=True)
     subprocess.run(["git", "-C", str(THIRD), "checkout", "-q", REPO_COMMIT], check=True)
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
-    for gid, name in WEIGHTS.values():
-        if not (CKPT_DIR / name).exists():
+    for gid, name, *_ in WEIGHTS.values():
+        if gid and not (CKPT_DIR / name).exists():
             import gdown
             gdown.download(id=gid, output=str(CKPT_DIR / name), quiet=False)
     print("lifter ready:", THIRD, CKPT_DIR)
@@ -124,34 +129,37 @@ def load_model(weights="b-h36m"):
     import torch
     sys.path.insert(0, str(THIRD))
     from model.MotionAGFormer import MotionAGFormer
-    model = MotionAGFormer(n_layers=16, dim_in=3, dim_feat=128, dim_rep=512, dim_out=3, mlp_ratio=4,
+    _, fname, n_layers, dim_feat, n_frames = WEIGHTS[weights]
+    model = MotionAGFormer(n_layers=n_layers, dim_in=3, dim_feat=dim_feat, dim_rep=512, dim_out=3, mlp_ratio=4,
                            act_layer=torch.nn.GELU, attn_drop=0.0, drop=0.0, drop_path=0.0,
                            use_layer_scale=True, layer_scale_init_value=1e-5, use_adaptive_fusion=True,
                            num_heads=8, qkv_bias=False, qkv_scale=None, hierarchical=False,
                            num_joints=17, use_temporal_similarity=True, temporal_connection_len=1,
-                           use_tcn=False, graph_only=False, neighbour_num=2, n_frames=N_FRAMES)
-    sd = torch.load(CKPT_DIR / WEIGHTS[weights][1], map_location="cpu", weights_only=False)["model"]
+                           use_tcn=False, graph_only=False, neighbour_num=2, n_frames=n_frames)
+    sd = torch.load(CKPT_DIR / fname, map_location="cpu", weights_only=False)
+    sd = sd.get("model", sd.get("model_pos", sd))
     model.load_state_dict({k.removeprefix("module."): v for k, v in sd.items()}, strict=True)
+    model.n_frames = n_frames
     return model.eval()
 
 
-def _windows(T):
-    """Start indices of 243-frame windows covering [0, T); short clips get one padded window."""
-    if T <= N_FRAMES:
+def _windows(T, n):
+    """Start indices of n-frame windows (half overlap) covering [0, T); short clips get one padded window."""
+    if T <= n:
         return [0]
-    starts = list(range(0, T - N_FRAMES + 1, N_FRAMES // 2))
-    if starts[-1] != T - N_FRAMES:
-        starts.append(T - N_FRAMES)
+    starts = list(range(0, T - n + 1, n // 2))
+    if starts[-1] != T - n:
+        starts.append(T - n)
     return starts
 
 
 def lift(model, x2d):
     """x2d (T, 17, 3) normalised H36M -> (T, 17, 3) root-relative 3D, flip-averaged."""
     import torch
-    T = len(x2d)
+    T, N_FRAMES = len(x2d), model.n_frames
     acc, cnt = np.zeros((T, 17, 3)), np.zeros(T)
     with torch.no_grad():
-        for s in _windows(T):
+        for s in _windows(T, N_FRAMES):
             seg = x2d[s:s + N_FRAMES]
             n = len(seg)
             if n < N_FRAMES:                                   # edge-pad, keep real timing
