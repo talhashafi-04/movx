@@ -12,6 +12,9 @@ Examples (run from the repository root):
     python src/build_yolo_pose_dataset.py --output outputs/yolo_pose_event --overwrite
     python src/build_yolo_pose_dataset.py \
         --output outputs/yolo_pose_nano --context-stride 5 --overwrite
+    # YOLO26x v2: self-teacher, context only from the pass-2 window AH-60 .. BR+60
+    python src/build_yolo_pose_dataset.py --output outputs/yolo26x_v2 --teacher yolo \
+        --context-stride 4 --context-window 60 --label-others --overwrite
 
 The optional context frames are added only for training participants and are
 fully pseudo-labelled. They are useful for YOLO26n, which runs over complete
@@ -128,6 +131,19 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="add every Nth non-event frame to train only; 0 disables context",
+    )
+    parser.add_argument(
+        "--context-window",
+        type=int,
+        default=None,
+        help="with --context-stride, take context frames only from AH-N .. BR+N "
+        "(the window pass 2 runs YOLO26x on) instead of the whole clip",
+    )
+    parser.add_argument(
+        "--label-others",
+        action="store_true",
+        help="also label the other people YOLO26x stored for each frame (up to 2 more), "
+        "so bystanders are not trained as background",
     )
     parser.add_argument("--jpeg-quality", type=int, default=95)
     parser.add_argument(
@@ -407,6 +423,8 @@ def build(args: argparse.Namespace) -> None:
         raise ValueError("--pseudo-confidence must be between 0 and 1")
     if args.context_stride < 0:
         raise ValueError("--context-stride cannot be negative")
+    if args.context_window is not None and (args.context_window < 0 or not args.context_stride):
+        raise ValueError("--context-window must be >= 0 and needs --context-stride")
     if not 1 <= args.jpeg_quality <= 100:
         raise ValueError("--jpeg-quality must be between 1 and 100")
 
@@ -416,6 +434,7 @@ def build(args: argparse.Namespace) -> None:
     split_counts: Counter = Counter()
     origin_counts: Counter = Counter()
     arm_indices = ARM_INDICES[args.arm]
+    others_written = 0
 
     for clip_number, (record, human_frames) in enumerate(loaded, 1):
         clip_path = repo / "trimmed" / record.clip_rel
@@ -423,8 +442,10 @@ def build(args: argparse.Namespace) -> None:
         vit_path = repo / "data" / "vitpose_plus_base" / f"{record.player}_{record.clip_stem}.npz"
         yolo_data = np.load(yolo_path)
         vit_data = np.load(vit_path)
-        yolo_kpts = yolo_data["kpts"][:, 0]
-        yolo_boxes = yolo_data["boxes"][:, 0]
+        yolo_all_kpts = yolo_data["kpts"]
+        yolo_all_boxes = yolo_data["boxes"]
+        yolo_kpts = yolo_all_kpts[:, 0]
+        yolo_boxes = yolo_all_boxes[:, 0]
         vit_kpts = vit_data["kpts"]
         vit_conf = vit_data["conf"]
         available = min(len(yolo_kpts), len(yolo_boxes), len(vit_kpts), len(vit_conf))
@@ -434,7 +455,12 @@ def build(args: argparse.Namespace) -> None:
             (index, item, "human_hybrid") for index, item in human_by_index.items()
         ]
         if args.context_stride and record.split == "train":
-            for index in range(0, available, args.context_stride):
+            if args.context_window is None:
+                first, last = 0, available - 1
+            else:
+                first = max(0, record.ah - 1 - args.context_window)
+                last = min(available - 1, record.br - 1 + args.context_window)
+            for index in range(first, last + 1, args.context_stride):
                 if index not in human_by_index:
                     selected.append((index, None, "pseudo_context"))
         selected.sort(key=lambda item: item[0])
@@ -501,6 +527,25 @@ def build(args: argparse.Namespace) -> None:
                     clip_context_skipped += 1
                     continue
                 label_text = yolo_line(points, visible, box, width, height)
+                if args.label_others:
+                    for other in range(1, yolo_all_boxes.shape[1]):
+                        other_box = yolo_all_boxes[frame_index, other]
+                        if not np.isfinite(other_box).all():
+                            continue
+                        other_kpts = yolo_all_kpts[frame_index, other]
+                        other_xy = other_kpts[:, :2].astype(np.float64)
+                        other_visible = np.where(
+                            np.isfinite(other_xy).all(axis=1)
+                            & (np.nan_to_num(other_kpts[:, 2]) >= args.pseudo_confidence),
+                            2,
+                            0,
+                        ).astype(np.int64)
+                        try:
+                            other_box = person_box(other_box, other_xy, other_visible, width, height)
+                        except ValueError:
+                            continue
+                        label_text += "\n" + yolo_line(other_xy, other_visible, other_box, width, height)
+                        others_written += 1
                 save_frame(frame, image_path, args.jpeg_quality)
                 label_path.write_text(label_text + "\n")
 
@@ -571,6 +616,9 @@ def build(args: argparse.Namespace) -> None:
         "arm": args.arm,
         "arm_indices": list(arm_indices),
         "context_stride": args.context_stride,
+        "context_window": args.context_window,
+        "label_others": args.label_others,
+        "other_people_labelled": others_written,
         "kpt_shape": [17, 3],
         "keypoint_names": COCO_KEYPOINTS,
     }
