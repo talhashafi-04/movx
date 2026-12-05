@@ -128,6 +128,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default=str(ROOT / "data" / "ap3d" / "ap3d_240fps.npz"))
     ap.add_argument("--init", default="b-h36m")
+    ap.add_argument("--resume", help="checkpoint saved by this script: continue from its weights and keep its best score")
     ap.add_argument("--out", default=str(CKPT_DIR / "motionagformer-b-ap3d240.pth.tr"))
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--steps", type=int, default=500, help="steps per epoch")
@@ -151,7 +152,14 @@ def main():
     va = Windows(d["valid_x"], d["valid_off"], np.random.default_rng(123))
     print(f"train {len(tr.vids)} videos, valid {len(va.vids)} videos, device {dev}", flush=True)
 
-    model = load_model(a.init).to(dev).train()
+    model = load_model(a.init)
+    start_ep, resumed = 1, None
+    if a.resume and Path(a.resume).exists():
+        resumed = torch.load(a.resume, map_location="cpu", weights_only=False)
+        model.load_state_dict(resumed["model"])
+        start_ep = int(resumed.get("epoch", 0)) + 1
+        print(f"resumed {a.resume}: epoch {start_ep - 1}, val elbow err {resumed.get('val_elbow_deg', float('nan')):.2f} deg", flush=True)
+    model = model.to(dev).train()
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=0.01)
     use_amp = a.amp and dev == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -159,7 +167,11 @@ def main():
     mp0, ang0 = validate(model, va, dev, a.val_batches, a.bs)
     print(f"epoch 0 (start)  val MPJPE {mp0:.4f}  elbow err {ang0:.2f} deg", flush=True)
     best = ang0
-    for ep in range(1, a.epochs + 1):
+    if resumed is not None:                       # never overwrite the saved model with a worse one
+        best = min(ang0, float(resumed.get("val_elbow_deg", ang0)))
+        for _ in range((start_ep - 1) * a.steps):  # put the LR schedule where it was
+            sched.step()
+    for ep in range(start_ep, a.epochs + 1):
         t0, run = time.time(), []
         for _ in range(a.steps):
             x, y = batch(tr, rng, a.bs)
