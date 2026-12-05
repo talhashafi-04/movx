@@ -38,6 +38,10 @@ WEIGHTS = {
     "s-ap3d": ("1IefdQBeaO6Ejpbfi4qvK2SUOupzgLxfJ", "motionagformer-s-ap3d.pth.tr", 26, 64, 81),
     # ours: B fine-tuned on AthletePose3D at 240 fps with detector-style noise (src/finetune_lift.py)
     "b-ap3d240": (None, "motionagformer-b-ap3d240.pth.tr", 16, 128, 243),
+    # the three fine-tuned runs of 2026-12-04, kept in git (models/lift3d_ft/)
+    "ft-main": (None, "../lift3d_ft/main.pth.tr", 16, 128, 243),   # elbow + bone loss, lr 5e-5
+    "ft-run3": (None, "../lift3d_ft/run3.pth.tr", 16, 128, 243),   # elbow loss only, lr 5e-5
+    "ft-run4": (None, "../lift3d_ft/run4.pth.tr", 16, 128, 243),   # elbow + bone loss, lr 1e-4
 }
 CKPT_DIR = ROOT / "models" / "lift3d"
 IMG_W, IMG_H = 1920, 1080
