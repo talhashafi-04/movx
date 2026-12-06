@@ -38,10 +38,14 @@ CROP = 128           # training window length, in frames
 # ---------------------------------------------------------------- data
 
 def _pose(model, clip):
-    """Return (xy (T, 17, 2), conf (T, 17)) for the bowler."""
+    """Return (xy (T, 17, 2), conf (T, 17)) for the bowler.
+
+    model is "yolo" (data/yolo26x), "vit", or a folder of .npz files in the data/yolo26x format.
+    """
     name = clip.replace("/", "_")[:-4] + ".npz"
-    if model == "yolo":
-        k = np.load(POSE_DIR / name)["kpts"][:, 0]                 # largest person
+    if model != "vit":
+        folder = POSE_DIR if model == "yolo" else ROOT / model
+        k = np.load(folder / name)["kpts"][:, 0]                    # largest person
         return k[..., :2].copy(), np.nan_to_num(k[..., 2])
     d = np.load(VIT_DIR / name)
     return d["kpts"].copy(), np.nan_to_num(d["conf"])
@@ -218,36 +222,68 @@ def train_one(tr, va, seed, epochs, log=print):
 
 
 def train(args, labels):
-    models = tuple(args.pose)
-    tr, va = load_split(labels, {"train"}, models), load_split(labels, {"val"}, models)
-    print(f"train {len(tr)} clips, val {len(va)} clips, pose {'+'.join(models)}, "
+    # --mix: every clip once per pose source, each with single-source features, so one
+    # TCN learns to read several pose models (the app feeds it YOLO26n and YOLO26x).
+    sources = [(m,) for m in args.mix] if args.mix else [tuple(args.pose or ["yolo"])]
+    tr = [it for s in sources for it in load_split(labels, {"train"}, s)]
+    va = [it for s in sources for it in load_split(labels, {"val"}, s)]
+    print(f"train {len(tr)} items, val {len(va)} items, pose {' | '.join('+'.join(s) for s in sources)}, "
           f"{tr[0]['x'].shape[1]} features")
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    for old in MODEL_DIR.glob("seed*.pt"):
+    model_dir = Path(args.model_dir)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    for old in model_dir.glob("seed*.pt"):
         old.unlink()
     for seed in range(args.seeds):
         model = train_one(tr, va, seed, args.epochs, log=print if args.verbose else lambda s: None)
-        torch.save({"state": model.state_dict(), "pose": models, "n_in": tr[0]["x"].shape[1]},
-                   MODEL_DIR / f"seed{seed}.pt")
+        torch.save({"state": model.state_dict(), "pose": sources[0], "n_in": tr[0]["x"].shape[1],
+                    "sources": sources}, model_dir / f"seed{seed}.pt")
         print(f"seed {seed}: val {summary(evaluate([model], va))}", flush=True)
-    print(f"{args.seeds} models -> {MODEL_DIR.relative_to(ROOT)}/")
+    print(f"{args.seeds} models -> {model_dir}/")
 
 
-def load_models():
+def export(args):
+    """Write the ensemble as the app's tcn.bin (read by movx_pipeline.Tcn and Tcn.kt).
+
+    Layout, little-endian: int32 magic 'MOVT', n_models, n_in, channels; then per model float32
+    input conv (ch, n_in) + bias, per dilation block conv1 (ch, ch, 3) + bias with BatchNorm
+    folded in, conv2 (ch, ch) + bias, and the output conv (2, ch) + bias.
+    """
+    models, _ = load_models(args.model_dir)
+    parts = []
+    for m in models:
+        m.eval()
+        parts += [m.inp.weight[:, :, 0], m.inp.bias]
+        for block in m.blocks:
+            bn = block.norm
+            scale = bn.weight / torch.sqrt(bn.running_var + bn.eps)
+            parts += [block.conv1.weight * scale[:, None, None],
+                      (block.conv1.bias - bn.running_mean) * scale + bn.bias,
+                      block.conv2.weight[:, :, 0], block.conv2.bias]
+        parts += [m.out.weight[:, :, 0], m.out.bias]
+    ch, n_in = models[0].inp.weight.shape[:2]
+    header = np.array([0x4D4F5654, len(models), n_in, ch], dtype="<i4").tobytes()
+    body = np.concatenate([p.detach().double().numpy().ravel() for p in parts]).astype("<f4").tobytes()
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_bytes(header + body)
+    print(f"{len(models)} models, {n_in} inputs, {ch} channels -> {args.out}")
+
+
+def load_models(model_dir=MODEL_DIR):
     models, pose = [], None
-    for f in sorted(MODEL_DIR.glob("seed*.pt")):
+    for f in sorted(Path(model_dir).glob("seed*.pt")):
         ck = torch.load(f)
         m = EventTCN(ck["n_in"])
         m.load_state_dict(ck["state"])
         models.append(m)
         pose = tuple(ck["pose"])
     if not models:
-        raise SystemExit(f"no models in {MODEL_DIR}, run train first")
+        raise SystemExit(f"no models in {model_dir}, run train first")
     return models, pose
 
 
 def run_eval(args, labels):
-    models, pose = load_models()
+    models, pose = load_models(args.model_dir)
+    pose = tuple(args.pose) if args.pose else pose  # e.g. score a TCN on another pose model's output
     print(f"ensemble of {len(models)} models, pose {'+'.join(pose)}")
     splits = [args.split] if args.split else ["val", "test"]
     all_rows = []
@@ -268,16 +304,23 @@ def run_eval(args, labels):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["train", "eval"])
+    ap.add_argument("mode", choices=["train", "eval", "export"])
     ap.add_argument("--labels", default=str(DEFAULT_LABELS))
-    ap.add_argument("--pose", nargs="+", choices=["yolo", "vit"], default=["yolo"],
-                    help="which pose outputs to use as input")
+    ap.add_argument("--pose", nargs="+",
+                    help="pose sources combined as input features: yolo, vit, or a folder of "
+                         ".npz files like data/yolo26x (train default: yolo; eval default: what the TCN was trained on)")
+    ap.add_argument("--mix", nargs="+",
+                    help="train on several single-source pose folders at once, one item per clip per source")
+    ap.add_argument("--model-dir", default=str(MODEL_DIR), help="where the seed*.pt ensemble is saved/read")
+    ap.add_argument("--out", default=str(ROOT / "outputs" / "tcn.bin"), help="export: tcn.bin path")
     ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--seeds", type=int, default=5, help="ensemble size")
     ap.add_argument("--verbose", action="store_true", help="print val scores during training")
     ap.add_argument("--split", choices=["train", "val", "test"])
     ap.add_argument("--csv", help="also save per-clip predictions here")
     args = ap.parse_args()
+    if args.mode == "export":
+        return export(args)
     labels, _ = read_labels(args.labels)
     train(args, labels) if args.mode == "train" else run_eval(args, labels)
 
